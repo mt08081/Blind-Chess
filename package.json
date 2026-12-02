@@ -1,0 +1,38 @@
+{
+  "name": "blind-chess-voice-pipeline",
+  "version": "0.1.0",
+  "description": "Offline-capable spoken chess notation recognition and legal move resolution pipeline",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "dev": "tsx src/startServer.ts",
+    "start": "node dist/startServer.js",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/audio.test.ts tests/parser.test.ts tests/resolver.test.ts tests/session.test.ts",
+    "test:integration": "vitest run tests/asr.integration.test.ts",
+    "download-model": "tsx scripts/download-model.ts",
+    "cli": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^3.8.0",
+    "chess.js": "^1.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
