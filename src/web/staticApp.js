@@ -3,6 +3,95 @@ import { renderBoardSvg } from '../../public/boardSvg.js';
 import { BrowserGameEngine } from './browserGameEngine.ts';
 
 const CIRCUMFERENCE = 2 * Math.PI * 82;
+const TRANSFORMERS_CDN =
+  'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js';
+const MODEL_ID = 'atamano/whisper-chess-tiny';
+
+const INLINE_WORKER_CODE = `
+import { env, pipeline } from '${TRANSFORMERS_CDN}';
+const MODEL_ID = '${MODEL_ID}';
+env.allowLocalModels = false;
+env.allowRemoteModels = true;
+if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
+  env.backends.onnx.wasm.numThreads = 1;
+}
+let pipelinePromise = null;
+const fileProgress = new Map();
+async function detectBrowserCacheSupport() {
+  try {
+    if (typeof caches !== 'undefined' && typeof caches.open === 'function') {
+      await caches.open('transformers-cache');
+      return true;
+    }
+  } catch {}
+  return false;
+}
+function reportOverallProgress(info) {
+  if (!info || !info.file) return;
+  if (info.status === 'progress' && typeof info.progress === 'number') {
+    fileProgress.set(info.file, info.progress);
+  } else if (info.status === 'done') {
+    fileProgress.set(info.file, 100);
+  }
+  let total = 0;
+  for (const pct of fileProgress.values()) total += pct;
+  const avg = fileProgress.size > 0 ? Math.round(total / fileProgress.size) : 0;
+  self.postMessage({ type: 'progress', progress: avg, file: info.file, status: info.status || 'progress' });
+}
+async function getTranscriber() {
+  if (!pipelinePromise) {
+    pipelinePromise = (async () => {
+      env.useBrowserCache = await detectBrowserCacheSupport();
+      return pipeline('automatic-speech-recognition', MODEL_ID, {
+        dtype: { encoder_model: 'int8', decoder_model_merged: 'int8' },
+        progress_callback: reportOverallProgress,
+      });
+    })();
+  }
+  return pipelinePromise;
+}
+self.addEventListener('message', async (event) => {
+  const msg = event.data;
+  if (!msg || !msg.type) return;
+  if (msg.type === 'ping') { self.postMessage({ type: 'pong' }); return; }
+  if (msg.type === 'warmup') {
+    self.postMessage({ type: 'status', message: 'Downloading model…' });
+    try {
+      await getTranscriber();
+      self.postMessage({ type: 'ready' });
+    } catch (err) {
+      pipelinePromise = null;
+      self.postMessage({ type: 'error', message: err instanceof Error ? err.message : 'Failed to load speech model.' });
+    }
+    return;
+  }
+  if (msg.type === 'transcribe') {
+    const start = performance.now();
+    try {
+      const transcriber = await getTranscriber();
+      const output = await transcriber(msg.samples, { language: msg.language || 'en', task: 'transcribe' });
+      const text = Array.isArray(output)
+        ? output.map((item) => item.text).join(' ').trim()
+        : (output && output.text ? output.text : '').trim();
+      self.postMessage({ type: 'result', id: msg.id, text, durationMs: Math.round(performance.now() - start) });
+    } catch (err) {
+      self.postMessage({ type: 'error', id: msg.id, message: err instanceof Error ? err.message : 'Speech transcription failed.' });
+    }
+  }
+});
+`;
+
+function getSafeStorage() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return undefined;
+    const probeKey = '__blind_chess_probe__';
+    window.localStorage.setItem(probeKey, '1');
+    window.localStorage.removeItem(probeKey);
+    return window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
 
 const els = {
   boardContainer: document.getElementById('board-container'),
@@ -45,13 +134,14 @@ const els = {
 };
 
 const engine = new BrowserGameEngine({
-  storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+  storage: getSafeStorage(),
 });
 
 const appState = {
   game: engine.getState(false),
   modelReady: false,
   modelProgress: 0,
+  modelError: null,
   viewMode: 'full',
   triggerMode: 'hold',
   flipped: false,
@@ -67,73 +157,270 @@ const appState = {
 
 let sfxCtx = null;
 let clipAudioEl = null;
-let workerReqSeq = 0;
-const pendingWorkerCalls = new Map();
 
-const asrWorker = new Worker('./asrWorker.js', { type: 'module' });
+class AsrClient {
+  constructor({ onProgress, onReady, onError }) {
+    this.onProgress = onProgress;
+    this.onReady = onReady;
+    this.onError = onError;
+    this.worker = null;
+    this.blobUrl = null;
+    this.mainThreadPipeline = null;
+    this.initPromise = null;
+    this.reqSeq = 0;
+    this.pending = new Map();
+  }
 
-asrWorker.addEventListener('message', (event) => {
-  const msg = event.data;
-  if (!msg || !msg.type) return;
+  probeWorker(workerFactory, timeoutMs = 2500) {
+    return new Promise((resolve, reject) => {
+      let worker;
+      try {
+        worker = workerFactory();
+      } catch (err) {
+        reject(err);
+        return;
+      }
 
-  if (msg.type === 'progress') {
-    appState.modelProgress = Math.max(appState.modelProgress, msg.progress || 0);
-    if (!appState.modelReady) {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          worker.terminate?.();
+        } catch {}
+        reject(new Error('Worker ping timeout'));
+      }, timeoutMs);
+
+      const onInitialMessage = (event) => {
+        if (event.data && event.data.type === 'pong') {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          worker.removeEventListener('message', onInitialMessage);
+          worker.removeEventListener('error', onInitialError);
+          resolve(worker);
+        }
+      };
+
+      const onInitialError = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          worker.terminate?.();
+        } catch {}
+        reject(new Error('Worker failed to load'));
+      };
+
+      worker.addEventListener('message', onInitialMessage);
+      worker.addEventListener('error', onInitialError);
+      worker.postMessage({ type: 'ping' });
+    });
+  }
+
+  attachWorkerListeners(worker) {
+    worker.addEventListener('message', (event) => {
+      const msg = event.data;
+      if (!msg || !msg.type) return;
+
+      if (msg.type === 'progress') {
+        this.onProgress(msg.progress || 0);
+        return;
+      }
+      if (msg.type === 'ready') {
+        this.onReady();
+        return;
+      }
+      if (msg.type === 'result') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          entry.resolve({
+            text: msg.text || '',
+            engine: 'whisper-chess-tiny-browser',
+            durationMs: msg.durationMs || 0,
+          });
+        }
+        return;
+      }
+      if (msg.type === 'error') {
+        if (msg.id && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          entry.reject(new Error(msg.message || 'Speech recognition failed.'));
+        } else {
+          this.onError(msg.message || 'Failed to load speech model.');
+        }
+      }
+    });
+
+    worker.addEventListener('error', () => {
+      this.onError('Speech worker encountered an error. You can still type moves below.');
+    });
+  }
+
+  async initMainThreadFallback() {
+    const mod = await import(TRANSFORMERS_CDN);
+    const { env, pipeline } = mod;
+    env.allowLocalModels = false;
+    env.allowRemoteModels = true;
+    if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
+      env.backends.onnx.wasm.numThreads = 1;
+    }
+    try {
+      if (typeof caches !== 'undefined' && typeof caches.open === 'function') {
+        await caches.open('transformers-cache');
+        env.useBrowserCache = true;
+      } else {
+        env.useBrowserCache = false;
+      }
+    } catch {
+      env.useBrowserCache = false;
+    }
+
+    const fileProgress = new Map();
+    const transcriber = await pipeline('automatic-speech-recognition', MODEL_ID, {
+      dtype: { encoder_model: 'int8', decoder_model_merged: 'int8' },
+      progress_callback: (info) => {
+        if (!info || !info.file) return;
+        if (info.status === 'progress' && typeof info.progress === 'number') {
+          fileProgress.set(info.file, info.progress);
+        } else if (info.status === 'done') {
+          fileProgress.set(info.file, 100);
+        }
+        let total = 0;
+        for (const pct of fileProgress.values()) total += pct;
+        const avg = fileProgress.size > 0 ? Math.round(total / fileProgress.size) : 0;
+        this.onProgress(avg);
+      },
+    });
+    this.mainThreadPipeline = transcriber;
+    this.onReady();
+  }
+
+  async ensureStarted() {
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      if (typeof Worker !== 'undefined') {
+        // Tier 1: external module worker (when docs/asrWorker.js is deployed alongside index.html)
+        try {
+          const workerUrl = new URL('./asrWorker.js', import.meta.url);
+          const worker = await this.probeWorker(
+            () => new Worker(workerUrl, { type: 'module' }),
+          );
+          this.worker = worker;
+          this.attachWorkerListeners(worker);
+          worker.postMessage({ type: 'warmup' });
+          return;
+        } catch {
+          // Fall through to Tier 2
+        }
+
+        // Tier 2: inline Blob module worker (works when only single-file index.html was uploaded)
+        try {
+          this.blobUrl = URL.createObjectURL(
+            new Blob([INLINE_WORKER_CODE], { type: 'application/javascript' }),
+          );
+          const blobUrl = this.blobUrl;
+          const worker = await this.probeWorker(
+            () => new Worker(blobUrl, { type: 'module' }),
+          );
+          this.worker = worker;
+          this.attachWorkerListeners(worker);
+          worker.postMessage({ type: 'warmup' });
+          return;
+        } catch {
+          if (this.blobUrl) {
+            URL.revokeObjectURL(this.blobUrl);
+            this.blobUrl = null;
+          }
+        }
+      }
+
+      // Tier 3: direct main-thread fallback if Workers are restricted
+      await this.initMainThreadFallback();
+    })();
+
+    try {
+      await this.initPromise;
+    } catch (err) {
+      this.initPromise = null;
+      this.onError(err instanceof Error ? err.message : 'Unable to initialize speech model.');
+      throw err;
+    }
+  }
+
+  async transcribe(samples16k) {
+    await this.ensureStarted();
+
+    if (this.mainThreadPipeline) {
+      const start = performance.now();
+      const output = await this.mainThreadPipeline(samples16k, {
+        language: 'en',
+        task: 'transcribe',
+      });
+      const text = Array.isArray(output)
+        ? output.map((item) => item.text).join(' ').trim()
+        : (output && output.text ? output.text : '').trim();
+      return {
+        text,
+        engine: 'whisper-chess-tiny-browser',
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+
+    if (!this.worker) {
+      throw new Error('Speech recognition worker is unavailable.');
+    }
+
+    return new Promise((resolve, reject) => {
+      const id = ++this.reqSeq;
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({
+        type: 'transcribe',
+        id,
+        samples: samples16k,
+        language: 'en',
+      });
+    });
+  }
+
+  dispose() {
+    try {
+      this.worker?.terminate?.();
+    } catch {}
+    if (this.blobUrl) {
+      URL.revokeObjectURL(this.blobUrl);
+      this.blobUrl = null;
+    }
+  }
+}
+
+const asrClient = new AsrClient({
+  onProgress: (pct) => {
+    appState.modelProgress = Math.max(appState.modelProgress, pct);
+    if (!appState.modelReady && !appState.modelError) {
       els.modelBadge.textContent = `Loading model… ${appState.modelProgress}%`;
     }
-    return;
-  }
-
-  if (msg.type === 'ready') {
+  },
+  onReady: () => {
     appState.modelReady = true;
+    appState.modelError = null;
     appState.game = engine.getState(true);
     renderView();
-    return;
-  }
-
-  if (msg.type === 'result') {
-    appState.modelReady = true;
-    const pending = pendingWorkerCalls.get(msg.id);
-    if (pending) {
-      pendingWorkerCalls.delete(msg.id);
-      pending.resolve({
-        text: msg.text || '',
-        engine: 'whisper-chess-tiny-browser',
-        durationMs: msg.durationMs || 0,
-      });
-    }
-    return;
-  }
-
-  if (msg.type === 'error') {
-    if (msg.id && pendingWorkerCalls.has(msg.id)) {
-      const pending = pendingWorkerCalls.get(msg.id);
-      pendingWorkerCalls.delete(msg.id);
-      pending.reject(new Error(msg.message || 'Speech recognition failed.'));
-    } else {
-      els.modelBadge.textContent = 'Model load error';
-      setFeedback('error', 'Could not load voice model', msg.message || 'Check your network connection and reload.');
-    }
-  }
+  },
+  onError: (message) => {
+    appState.modelError = message;
+    els.modelBadge.textContent = 'Model load error';
+    els.modelBadge.classList.remove('is-ready');
+    setFeedback(
+      'error',
+      'Voice model failed to load',
+      `${message} You can still type moves in the box below.`,
+    );
+  },
 });
-
-asrWorker.addEventListener('error', () => {
-  els.modelBadge.textContent = 'Model worker error';
-  setFeedback('error', 'Voice model worker failed', 'Try reloading the page in Chrome or Edge.');
-});
-
-function transcribeInWorker(samples16k) {
-  return new Promise((resolve, reject) => {
-    const id = ++workerReqSeq;
-    pendingWorkerCalls.set(id, { resolve, reject });
-    asrWorker.postMessage({
-      type: 'transcribe',
-      id,
-      samples: samples16k,
-      language: 'en',
-    });
-  });
-}
 
 function playTone(freq, durationMs, type = 'sine', volume = 0.08) {
   if (!appState.sfxEnabled) return;
@@ -269,6 +556,9 @@ function renderView() {
   if (appState.modelReady) {
     els.modelBadge.textContent = 'Model ready (in browser)';
     els.modelBadge.classList.add('is-ready');
+  } else if (appState.modelError) {
+    els.modelBadge.textContent = 'Model load error';
+    els.modelBadge.classList.remove('is-ready');
   } else if (appState.modelProgress > 0) {
     els.modelBadge.textContent = `Loading model… ${appState.modelProgress}%`;
     els.modelBadge.classList.remove('is-ready');
@@ -458,7 +748,7 @@ async function finishRecordingAndSubmit() {
     const data = await engine.submitAudioSamples(
       capture.samples,
       16000,
-      transcribeInWorker,
+      (samples16k) => asrClient.transcribe(samples16k),
       appState.modelReady,
     );
     appState.modelReady = true;
@@ -629,6 +919,7 @@ function wireEvents() {
 
   window.addEventListener('pagehide', () => {
     recorder.release();
+    asrClient.dispose();
     if (appState.lastClipUrl) {
       URL.revokeObjectURL(appState.lastClipUrl);
     }
@@ -702,11 +993,22 @@ function wireEvents() {
 }
 
 function init() {
-  appState.flipped = appState.game.mode === 'ai' && appState.game.playerColor === 'b';
-  wireEvents();
-  updatePttUi();
-  renderView();
-  asrWorker.postMessage({ type: 'warmup' });
+  try {
+    appState.flipped = appState.game.mode === 'ai' && appState.game.playerColor === 'b';
+    wireEvents();
+    updatePttUi();
+    renderView();
+  } catch (err) {
+    setFeedback(
+      'error',
+      'UI initialization error',
+      err instanceof Error ? err.message : 'Unable to initialize chessboard.',
+    );
+  }
+
+  void asrClient.ensureStarted().catch(() => {
+    // Error is already surfaced via AsrClient onError
+  });
 }
 
 init();

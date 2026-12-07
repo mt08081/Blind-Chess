@@ -1,7 +1,7 @@
 # Hosting Blind Chess Online for Free (Static Browser Build)
 
 Hugging Face now requires a paid plan for Docker/Gradio Spaces, while **Static Spaces remain 100% free**.
-To give you free HTTPS hosting anywhere, `npm run build:static` compiles the entire Blind Chess app (`chess.js`, audio DSP, spoken move parser, AI opponent, and `atamano/whisper-chess-tiny` via `@huggingface/transformers` inside a Web Worker) into a static `docs/` folder — **no backend server needed**.
+To give you free HTTPS hosting anywhere, `npm run build:static` compiles the entire Blind Chess app (`chess.js`, audio DSP, spoken move parser, AI opponent, styles, and `atamano/whisper-chess-tiny` Web Worker/fallback loader) into a **self-contained `docs/index.html`** (plus an optional `docs/asrWorker.js`) — **no backend server needed**.
 
 - **Cost:** \$0 forever (no credit card, no sleep/cold-start, automatic HTTPS).
 - **How the model works:** On your very first visit on a device, your browser downloads `atamano/whisper-chess-tiny` (~62 MB) once and caches it locally in browser storage. Every move and every visit after that runs locally in your browser.
@@ -19,13 +19,14 @@ To give you free HTTPS hosting anywhere, `npm run build:static` compiles the ent
    - **Visibility:** **Private** (for personal practice) or **Public**
    - Click **Create Space**.
 2. Open the **Files** tab in your new Space → click **Add file** → **Upload files**.
-3. Upload the files inside `c:\Users\mhass\Downloads\Blind Chess\docs\`:
-   - `index.html`
-   - `styles.css`
-   - `app.bundle.js`
-   - `asrWorker.js`
+3. Drag and drop the files from `c:\Users\mhass\Downloads\Blind Chess\docs\`:
+   - `index.html` *(required — self-contained with all UI, chess engine, and styles)*
+   - `asrWorker.js` *(recommended alongside `index.html` for off-thread speech recognition)*
    *(Click **Commit changes to main**.)*
-4. Open the **App** tab (or the direct `https://<YOUR_HF_USERNAME>-blind-chess.hf.space` URL from **Embed this Space**) and allow microphone access!
+4. **Access from any device (including mobile):**
+   - Click the **⋮** menu (top right of your Space) → **Embed this Space** → copy the **Direct URL**:
+     `https://<YOUR_HF_USERNAME>-<YOUR_SPACE_NAME>.static.hf.space`
+   - Open that direct `.static.hf.space` URL on your phone or any computer and allow microphone access! *(Wait ~15–30 seconds on the very first visit while the 62 MB model downloads and shows `Model ready (in browser)`.)*
 
 ### Method 2: Push the Whole Repo via Git
 Because `README.md` already has `sdk: static` and `app_file: docs/index.html` at the top, you can also push this folder directly:

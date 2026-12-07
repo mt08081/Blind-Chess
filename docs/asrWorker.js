@@ -1,10 +1,9 @@
-import { env, pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+import { env, pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js';
 
 const MODEL_ID = 'atamano/whisper-chess-tiny';
 
 env.allowLocalModels = false;
 env.allowRemoteModels = true;
-env.useBrowserCache = true;
 if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
   // Single-threaded WASM avoids SharedArrayBuffer / COOP-COEP requirements on static hosts
   env.backends.onnx.wasm.numThreads = 1;
@@ -12,6 +11,18 @@ if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
 
 let pipelinePromise = null;
 const fileProgress = new Map();
+
+async function detectBrowserCacheSupport() {
+  try {
+    if (typeof caches !== 'undefined' && typeof caches.open === 'function') {
+      await caches.open('transformers-cache');
+      return true;
+    }
+  } catch {
+    // Cache Storage may be blocked inside cross-origin iframes
+  }
+  return false;
+}
 
 function reportOverallProgress(info) {
   if (!info || !info.file) return;
@@ -36,13 +47,16 @@ function reportOverallProgress(info) {
 
 async function getTranscriber() {
   if (!pipelinePromise) {
-    pipelinePromise = pipeline('automatic-speech-recognition', MODEL_ID, {
-      dtype: {
-        encoder_model: 'int8',
-        decoder_model_merged: 'int8',
-      },
-      progress_callback: reportOverallProgress,
-    });
+    pipelinePromise = (async () => {
+      env.useBrowserCache = await detectBrowserCacheSupport();
+      return pipeline('automatic-speech-recognition', MODEL_ID, {
+        dtype: {
+          encoder_model: 'int8',
+          decoder_model_merged: 'int8',
+        },
+        progress_callback: reportOverallProgress,
+      });
+    })();
   }
   return pipelinePromise;
 }
@@ -51,11 +65,18 @@ self.addEventListener('message', async (event) => {
   const msg = event.data;
   if (!msg || !msg.type) return;
 
+  if (msg.type === 'ping') {
+    self.postMessage({ type: 'pong' });
+    return;
+  }
+
   if (msg.type === 'warmup') {
+    self.postMessage({ type: 'status', message: 'Downloading model…' });
     try {
       await getTranscriber();
       self.postMessage({ type: 'ready' });
     } catch (err) {
+      pipelinePromise = null;
       self.postMessage({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to load speech model.',

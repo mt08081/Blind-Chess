@@ -10,33 +10,42 @@ async function main() {
   await fs.rm(docsDir, { recursive: true, force: true });
   await fs.mkdir(docsDir, { recursive: true });
 
-  await build({
+  const bundleResult = await build({
     entryPoints: [path.join(rootDir, 'src', 'web', 'staticApp.js')],
-    outfile: path.join(docsDir, 'app.bundle.js'),
     bundle: true,
     format: 'esm',
     target: ['es2022'],
     platform: 'browser',
     minify: true,
-    sourcemap: true,
+    write: false,
   });
 
-  await fs.copyFile(
-    path.join(publicDir, 'styles.css'),
-    path.join(docsDir, 'styles.css'),
+  const bundledJs = bundleResult.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+  const cssSource = (await fs.readFile(path.join(publicDir, 'styles.css'), 'utf8')).replace(
+    /<\/style/gi,
+    '<\\/style',
   );
+  const htmlSource = await fs.readFile(path.join(publicDir, 'index.html'), 'utf8');
 
+  const selfContainedHtml = htmlSource
+    .replace('<link rel="stylesheet" href="/styles.css">', `<style>\n${cssSource}\n</style>`)
+    .replace(
+      '<script type="module" src="/app.js"></script>',
+      `<script type="module">\n${bundledJs}\n</script>`,
+    );
+
+  if (
+    selfContainedHtml.includes('href="/styles.css"') ||
+    selfContainedHtml.includes('src="/app.js"')
+  ) {
+    throw new Error('Failed to inline styles.css or app.js into docs/index.html');
+  }
+
+  await fs.writeFile(path.join(docsDir, 'index.html'), selfContainedHtml, 'utf8');
   await fs.copyFile(
     path.join(rootDir, 'src', 'web', 'asrWorker.js'),
     path.join(docsDir, 'asrWorker.js'),
   );
-
-  const htmlSource = await fs.readFile(path.join(publicDir, 'index.html'), 'utf8');
-  const staticHtml = htmlSource
-    .replace('href="/styles.css"', 'href="./styles.css"')
-    .replace('src="/app.js"', 'src="./app.bundle.js"');
-
-  await fs.writeFile(path.join(docsDir, 'index.html'), staticHtml, 'utf8');
 
   const files = await fs.readdir(docsDir);
   console.log('Built static Blind Chess site into docs/:');
