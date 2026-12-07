@@ -1,0 +1,9 @@
+node_modules
+dist
+models
+tests
+.agents
+.git
+.tmp-skills
+coverage
+*.log

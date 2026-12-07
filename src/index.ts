@@ -8,6 +8,7 @@ export {
   trimSilence,
   normalizePeak,
   normalizeRms,
+  preprocessSamples,
   preprocessAudio,
   type TrimSilenceOptions,
 } from './audio/preprocess.js';

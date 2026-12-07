@@ -378,6 +378,7 @@ export class PushToTalkRecorder {
       this.emitState();
       return {
         blob,
+        samples: resampled,
         durationMs,
         rms: stats.rms,
         peak: stats.peak,

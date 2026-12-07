@@ -1,3 +1,13 @@
+---
+title: Blind Chess
+emoji: "♟️"
+colorFrom: green
+colorTo: yellow
+sdk: static
+app_file: docs/index.html
+pinned: false
+---
+
 # Blind Chess — Spoken Chess Notation Pipeline & UI/UX Skills
 
 This workspace contains:

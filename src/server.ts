@@ -58,6 +58,25 @@ const MIME_TYPES: Record<string, string> = {
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_JSON_BYTES = 256 * 1024; // 256 KB
+const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const MAX_SESSIONS = 500;
+
+interface SessionEntry {
+  session: VoiceChessSession;
+  mode: GameMode;
+  difficulty: Difficulty;
+  playerColor: 'w' | 'b';
+  moveInfoStack: LastMoveInfo[];
+  lastAccessedAt: number;
+}
+
+function resolveSessionId(req: IncomingMessage): string {
+  const raw = req.headers['x-session-id'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) return 'default';
+  const cleaned = value.trim().slice(0, 128);
+  return cleaned || 'default';
+}
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
   const body = JSON.stringify(data);
@@ -114,22 +133,18 @@ function buildStatusText(chess: Chess): string {
 
 export interface AppServerHandle {
   server: http.Server;
-  start(port?: number): Promise<number>;
+  start(port?: number, host?: string): Promise<number>;
   stop(): Promise<void>;
-  getState(): GameStateSnapshot;
+  getState(sessionId?: string): GameStateSnapshot;
 }
 
 export function createAppServer(options: CreateAppServerOptions = {}): AppServerHandle {
   const recognizer = options.recognizer ?? new WhisperChessRecognizer({ offline: true });
   const pipeline = new SpokenChessPipeline({ recognizer });
-  const session = new VoiceChessSession(pipeline);
   const publicDir = path.resolve(options.publicDir ?? path.join(process.cwd(), 'public'));
 
-  let mode: GameMode = 'ai';
-  let difficulty: Difficulty = 'club';
-  let playerColor: 'w' | 'b' = 'w';
+  const sessions = new Map<string, SessionEntry>();
   let modelReady = false;
-  const moveInfoStack: LastMoveInfo[] = [];
 
   if (options.autoWarmup !== false) {
     void pipeline
@@ -142,34 +157,79 @@ export function createAppServer(options: CreateAppServerOptions = {}): AppServer
       });
   }
 
-  function getState(): GameStateSnapshot {
-    const chess = new Chess(session.fen);
+  function pruneExpiredSessions(now: number): void {
+    for (const [id, entry] of sessions) {
+      if (now - entry.lastAccessedAt > SESSION_TTL_MS) {
+        sessions.delete(id);
+      }
+    }
+    while (sessions.size >= MAX_SESSIONS) {
+      let oldestId: string | null = null;
+      let oldestTime = Infinity;
+      for (const [id, entry] of sessions) {
+        if (entry.lastAccessedAt < oldestTime) {
+          oldestTime = entry.lastAccessedAt;
+          oldestId = id;
+        }
+      }
+      if (!oldestId) break;
+      sessions.delete(oldestId);
+    }
+  }
+
+  function getOrCreateSession(sessionId = 'default'): SessionEntry {
+    const now = Date.now();
+    const existing = sessions.get(sessionId);
+    if (existing) {
+      existing.lastAccessedAt = now;
+      return existing;
+    }
+
+    pruneExpiredSessions(now);
+    const created: SessionEntry = {
+      session: new VoiceChessSession(pipeline),
+      mode: 'ai',
+      difficulty: 'club',
+      playerColor: 'w',
+      moveInfoStack: [],
+      lastAccessedAt: now,
+    };
+    sessions.set(sessionId, created);
+    return created;
+  }
+
+  function getState(sessionId = 'default'): GameStateSnapshot {
+    const entry = getOrCreateSession(sessionId);
+    const chess = new Chess(entry.session.fen);
     return {
-      fen: session.fen,
-      turn: session.turn,
+      fen: entry.session.fen,
+      turn: entry.session.turn,
       moveNumber: chess.moveNumber(),
-      history: session.history,
+      history: entry.session.history,
       legalMovesCount: chess.moves().length,
       isCheck: chess.isCheck(),
       isCheckmate: chess.isCheckmate(),
       isDraw: chess.isDraw(),
       isGameOver: chess.isGameOver(),
       statusText: buildStatusText(chess),
-      mode,
-      difficulty,
-      playerColor,
+      mode: entry.mode,
+      difficulty: entry.difficulty,
+      playerColor: entry.playerColor,
       modelReady,
-      lastMove: moveInfoStack.length > 0 ? moveInfoStack[moveInfoStack.length - 1] : null,
+      lastMove:
+        entry.moveInfoStack.length > 0
+          ? entry.moveInfoStack[entry.moveInfoStack.length - 1]
+          : null,
     };
   }
 
-  function recordMatchedMove(result: ResolutionResult): string | undefined {
+  function recordMatchedMove(entry: SessionEntry, result: ResolutionResult): string | undefined {
     if (result.status !== 'matched' || !result.move) {
       return undefined;
     }
-    const lastHistory = session.history[session.history.length - 1];
-    const turn = lastHistory?.turn ?? (session.turn === 'w' ? 'b' : 'w');
-    moveInfoStack.push({
+    const lastHistory = entry.session.history[entry.session.history.length - 1];
+    const turn = lastHistory?.turn ?? (entry.session.turn === 'w' ? 'b' : 'w');
+    entry.moveInfoStack.push({
       from: result.move.from,
       to: result.move.to,
       san: result.move.san,
@@ -179,17 +239,20 @@ export function createAppServer(options: CreateAppServerOptions = {}): AppServer
     return formatMoveForSpeech(result.move.san, turn);
   }
 
-  function maybePlayAiReply(): { aiMove?: ResolvedMove; aiSpokenSummary?: string } {
-    if (mode !== 'ai' || session.isGameOver || session.turn === playerColor) {
+  function maybePlayAiReply(entry: SessionEntry): {
+    aiMove?: ResolvedMove;
+    aiSpokenSummary?: string;
+  } {
+    if (entry.mode !== 'ai' || entry.session.isGameOver || entry.session.turn === entry.playerColor) {
       return {};
     }
-    const aiPick = chooseOpponentMove(session.fen, difficulty);
+    const aiPick = chooseOpponentMove(entry.session.fen, entry.difficulty);
     if (!aiPick) {
       return {};
     }
-    const aiRes = session.submitTranscript(aiPick.uci);
+    const aiRes = entry.session.submitTranscript(aiPick.uci);
     if (aiRes.status === 'matched' && aiRes.move) {
-      const aiSpokenSummary = recordMatchedMove(aiRes);
+      const aiSpokenSummary = recordMatchedMove(entry, aiRes);
       return {
         aiMove: aiRes.move,
         aiSpokenSummary,
@@ -230,102 +293,122 @@ export function createAppServer(options: CreateAppServerOptions = {}): AppServer
     const method = (req.method ?? 'GET').toUpperCase();
 
     try {
+      if (method === 'GET' && pathname === '/health') {
+        sendJson(res, 200, {
+          ok: true,
+          modelReady,
+          activeSessions: sessions.size,
+        });
+        return;
+      }
+
+      const sessionId = resolveSessionId(req);
+
       if (method === 'GET' && pathname === '/api/state') {
-        sendJson(res, 200, getState());
+        sendJson(res, 200, getState(sessionId));
         return;
       }
 
       if (method === 'POST' && pathname === '/api/game/new') {
+        const entry = getOrCreateSession(sessionId);
         const body = await readJsonBody<{
           mode?: GameMode;
           difficulty?: Difficulty;
           playerColor?: 'w' | 'b';
         }>(req);
 
-        if (body.mode === 'ai' || body.mode === 'solo') mode = body.mode;
+        if (body.mode === 'ai' || body.mode === 'solo') entry.mode = body.mode;
         if (body.difficulty === 'casual' || body.difficulty === 'club' || body.difficulty === 'tactician') {
-          difficulty = body.difficulty;
+          entry.difficulty = body.difficulty;
         }
         if (body.playerColor === 'w' || body.playerColor === 'b') {
-          playerColor = body.playerColor;
+          entry.playerColor = body.playerColor;
         }
 
-        session.reset();
-        moveInfoStack.length = 0;
+        entry.session.reset();
+        entry.moveInfoStack.length = 0;
 
-        const aiReply = maybePlayAiReply();
+        const aiReply = maybePlayAiReply(entry);
         sendJson(res, 200, {
           ...aiReply,
-          state: getState(),
+          state: getState(sessionId),
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/game/undo') {
+        const entry = getOrCreateSession(sessionId);
         const pliesToUndo =
-          mode === 'ai' && session.turn === playerColor && session.history.length >= 2 ? 2 : 1;
+          entry.mode === 'ai' &&
+          entry.session.turn === entry.playerColor &&
+          entry.session.history.length >= 2
+            ? 2
+            : 1;
 
         for (let i = 0; i < pliesToUndo; i++) {
-          const undone = session.undo();
+          const undone = entry.session.undo();
           if (undone) {
-            moveInfoStack.pop();
+            entry.moveInfoStack.pop();
           }
         }
-        sendJson(res, 200, { state: getState() });
+        sendJson(res, 200, { state: getState(sessionId) });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/move/text') {
+        const entry = getOrCreateSession(sessionId);
         const body = await readJsonBody<{ transcript?: string }>(req);
         const transcript = typeof body.transcript === 'string' ? body.transcript : '';
-        const resolution = session.submitTranscript(transcript);
-        const spokenSummary = recordMatchedMove(resolution);
-        const aiReply = resolution.status === 'matched' ? maybePlayAiReply() : {};
+        const resolution = entry.session.submitTranscript(transcript);
+        const spokenSummary = recordMatchedMove(entry, resolution);
+        const aiReply = resolution.status === 'matched' ? maybePlayAiReply(entry) : {};
 
         sendJson(res, 200, {
           resolution,
           spokenSummary,
           ...aiReply,
-          state: getState(),
+          state: getState(sessionId),
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/move/candidate') {
+        const entry = getOrCreateSession(sessionId);
         const body = await readJsonBody<{ uci?: string }>(req);
         const uci = typeof body.uci === 'string' ? body.uci : '';
-        const resolution = session.submitTranscript(uci);
-        const spokenSummary = recordMatchedMove(resolution);
-        const aiReply = resolution.status === 'matched' ? maybePlayAiReply() : {};
+        const resolution = entry.session.submitTranscript(uci);
+        const spokenSummary = recordMatchedMove(entry, resolution);
+        const aiReply = resolution.status === 'matched' ? maybePlayAiReply(entry) : {};
 
         sendJson(res, 200, {
           resolution,
           spokenSummary,
           ...aiReply,
-          state: getState(),
+          state: getState(sessionId),
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/move/audio') {
+        const entry = getOrCreateSession(sessionId);
         const wavBuffer = await readBodyBuffer(req, MAX_AUDIO_BYTES);
         if (wavBuffer.length === 0) {
           sendJson(res, 400, { error: 'Empty audio payload' });
           return;
         }
-        const resolution: PipelineResult = await session.submitAudio(wavBuffer);
+        const resolution: PipelineResult = await entry.session.submitAudio(wavBuffer);
         modelReady = true;
         console.info(
-          `[audio] bytes=${wavBuffer.length} dur=${Math.round(resolution.audio?.durationMs ?? 0)}ms rms=${(resolution.audio?.rms ?? 0).toFixed(3)} raw=${JSON.stringify(resolution.rawTranscript)} status=${resolution.status} san=${resolution.move?.san ?? '-'} asr=${resolution.asr?.durationMs ?? 0}ms`,
+          `[audio] session=${sessionId} bytes=${wavBuffer.length} dur=${Math.round(resolution.audio?.durationMs ?? 0)}ms rms=${(resolution.audio?.rms ?? 0).toFixed(3)} raw=${JSON.stringify(resolution.rawTranscript)} status=${resolution.status} san=${resolution.move?.san ?? '-'} asr=${resolution.asr?.durationMs ?? 0}ms`,
         );
-        const spokenSummary = recordMatchedMove(resolution);
-        const aiReply = resolution.status === 'matched' ? maybePlayAiReply() : {};
+        const spokenSummary = recordMatchedMove(entry, resolution);
+        const aiReply = resolution.status === 'matched' ? maybePlayAiReply(entry) : {};
 
         sendJson(res, 200, {
           resolution,
           spokenSummary,
           ...aiReply,
-          state: getState(),
+          state: getState(sessionId),
         });
         return;
       }
@@ -345,10 +428,10 @@ export function createAppServer(options: CreateAppServerOptions = {}): AppServer
   return {
     server,
     getState,
-    async start(port = 3000): Promise<number> {
+    async start(port = 3000, host = '0.0.0.0'): Promise<number> {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(port, () => {
+        server.listen(port, host, () => {
           server.off('error', reject);
           const addr = server.address();
           const boundPort = typeof addr === 'object' && addr ? addr.port : port;

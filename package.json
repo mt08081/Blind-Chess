@@ -13,6 +13,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:static": "node scripts/build-static.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "tsx src/startServer.ts",
     "start": "node dist/startServer.js",

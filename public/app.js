@@ -250,8 +250,32 @@ function updatePttUi() {
       : 'Hold Space or press and hold the microphone, then release after speaking a move.';
 }
 
+const SESSION_STORAGE_KEY = 'blind-chess-session-id';
+
+function getSessionId() {
+  try {
+    let id = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!id) {
+      id =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'default';
+  }
+}
+
+const CLIENT_SESSION_ID = getSessionId();
+
 async function apiJson(url, options = {}) {
-  const res = await fetch(url, options);
+  const headers = {
+    'X-Session-Id': CLIENT_SESSION_ID,
+    ...(options.headers || {}),
+  };
+  const res = await fetch(url, { ...options, headers });
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
@@ -385,7 +409,10 @@ async function finishRecordingAndSubmit() {
 
     const res = await fetch('/api/move/audio', {
       method: 'POST',
-      headers: { 'Content-Type': 'audio/wav' },
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-Session-Id': CLIENT_SESSION_ID,
+      },
       body: capture.blob,
     });
     const data = await res.json();

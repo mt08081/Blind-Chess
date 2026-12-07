@@ -143,4 +143,41 @@ describe('Blind Chess HTTP server & API integration', () => {
     expect(data.state.history).toHaveLength(1);
     expect(data.state.turn).toBe('b');
   });
+
+  it('exposes /health and isolates game state per X-Session-Id header', async () => {
+    const healthRes = await fetch(`${baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    const health = await healthRes.json();
+    expect(health.ok).toBe(true);
+    expect(typeof health.activeSessions).toBe('number');
+
+    await fetch(`${baseUrl}/api/game/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Id': 'player-alpha' },
+      body: JSON.stringify({ mode: 'solo' }),
+    });
+    await fetch(`${baseUrl}/api/game/new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Id': 'player-beta' },
+      body: JSON.stringify({ mode: 'solo' }),
+    });
+
+    await fetch(`${baseUrl}/api/move/text`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Id': 'player-alpha' },
+      body: JSON.stringify({ transcript: 'e4' }),
+    });
+
+    const alphaState = await (
+      await fetch(`${baseUrl}/api/state`, { headers: { 'X-Session-Id': 'player-alpha' } })
+    ).json();
+    const betaState = await (
+      await fetch(`${baseUrl}/api/state`, { headers: { 'X-Session-Id': 'player-beta' } })
+    ).json();
+
+    expect(alphaState.history).toHaveLength(1);
+    expect(alphaState.history[0].san).toBe('e4');
+    expect(betaState.history).toHaveLength(0);
+    expect(betaState.turn).toBe('w');
+  });
 });

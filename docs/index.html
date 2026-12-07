@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#101614">
+  <title>Blind Chess — Voice Chess Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Public+Sans:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#voice-console">Skip to voice control</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="24" height="24" rx="4" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M10 21h8M11.5 18l1.2-6.5L10 9.5l2.5-2.5L14 8.5 15.5 7 18 9.5l-2.7 2 1.2 6.5h-5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+      </svg>
+      <h1 class="brand-title">Blind Chess</h1>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="segmented-group" role="group" aria-label="Board visibility">
+        <button type="button" class="seg-btn" data-view-mode="blindfold" aria-pressed="false">Blindfold</button>
+        <button type="button" class="seg-btn" data-view-mode="grid" aria-pressed="false">Grid</button>
+        <button type="button" class="seg-btn is-active" data-view-mode="full" aria-pressed="true">Full</button>
+      </div>
+
+      <button type="button" id="new-game-btn" class="btn btn-secondary">New Game</button>
+    </div>
+  </header>
+
+  <section id="new-game-confirm" class="confirm-banner" hidden aria-live="polite">
+    <p class="confirm-text">Start a fresh game and clear the current board?</p>
+    <div class="confirm-actions">
+      <button type="button" id="confirm-new-game-btn" class="btn btn-primary">Start New Game</button>
+      <button type="button" id="cancel-new-game-btn" class="btn btn-ghost">Keep Playing</button>
+    </div>
+  </section>
+
+  <main class="studio-layout">
+    <section class="board-stage" aria-label="Chessboard">
+      <div id="board-frame" class="board-frame">
+        <div id="board-container" class="board-container" aria-label="Chessboard squares"></div>
+
+        <div id="blindfold-veil" class="blindfold-veil" hidden>
+          <p class="veil-kicker">Blindfold Mode</p>
+          <p id="veil-last-move" class="veil-move" translate="no">Start Position</p>
+          <p id="veil-subtext" class="veil-subtext">Hold Peek or press P to inspect the board</p>
+        </div>
+      </div>
+
+      <div class="board-toolbar">
+        <button type="button" id="peek-btn" class="btn btn-secondary" hidden>Hold to Peek (P)</button>
+        <button type="button" id="flip-btn" class="btn btn-ghost" aria-pressed="false">Flip Board</button>
+        <button type="button" id="undo-btn" class="btn btn-ghost">Undo Move</button>
+        <button type="button" id="repeat-btn" class="btn btn-ghost">Repeat Move (R)</button>
+      </div>
+    </section>
+
+    <section id="voice-console" class="voice-console" aria-label="Voice controls and move sheet">
+      <div class="status-header">
+        <div class="status-primary">
+          <span id="turn-dot" class="turn-dot is-white" aria-hidden="true"></span>
+          <h2 id="status-text" class="status-text">White to move</h2>
+        </div>
+        <span id="model-badge" class="model-badge">Loading model…</span>
+      </div>
+
+      <div class="ptt-stage">
+        <div class="ptt-shell">
+          <svg class="ptt-ring-svg" viewBox="0 0 180 180" aria-hidden="true">
+            <circle class="ptt-ring-track" cx="90" cy="90" r="82" />
+            <circle id="ptt-ring-level" class="ptt-ring-level" cx="90" cy="90" r="82" />
+          </svg>
+
+          <button
+            type="button"
+            id="ptt-button"
+            class="ptt-medallion"
+            aria-pressed="false"
+            aria-describedby="ptt-hint"
+          >
+            <svg class="mic-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span id="ptt-label" class="ptt-label">Hold to Speak</span>
+          </button>
+        </div>
+
+        <p id="ptt-hint" class="ptt-hint">Hold Space or press and hold the button, then release after speaking a move.</p>
+
+        <div class="trigger-mode-row" role="group" aria-label="Microphone trigger mode">
+          <button type="button" class="mode-pill is-active" data-trigger-mode="hold" aria-pressed="true">Hold to Talk</button>
+          <button type="button" class="mode-pill" data-trigger-mode="tap" aria-pressed="false">Tap to Talk</button>
+          <button type="button" id="mic-arm-btn" class="mode-pill" aria-pressed="false">Arm Mic</button>
+        </div>
+      </div>
+
+      <div id="feedback-panel" class="feedback-panel" aria-live="polite">
+        <div class="feedback-row">
+          <div>
+            <p id="feedback-title" class="feedback-title">Ready for your move.</p>
+            <p id="feedback-detail" class="feedback-detail">Say a move like “e four”, “knight f three”, or “castle kingside”.</p>
+          </div>
+          <button type="button" id="play-clip-btn" class="btn btn-ghost btn-clip" hidden>Play Last Clip</button>
+        </div>
+        <div id="candidate-tray" class="candidate-tray" hidden></div>
+      </div>
+
+      <form id="text-move-form" class="text-move-form" novalidate>
+        <label class="field-label" for="move-input">Type a move or spoken phrase</label>
+        <div class="input-row">
+          <input
+            id="move-input"
+            name="move"
+            type="text"
+            class="text-input"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="e.g. knight f 3, e2 to e4, O-O…"
+          >
+          <button type="submit" class="btn btn-primary">Play Move</button>
+        </div>
+      </form>
+
+      <div class="moves-card">
+        <div class="moves-card-header">
+          <h3 class="section-heading">Move Sheet</h3>
+          <span id="move-count" class="move-count">0 plies</span>
+        </div>
+        <div id="moves-scroll" class="moves-scroll">
+          <table class="moves-table">
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">White</th>
+                <th scope="col">Black</th>
+              </tr>
+            </thead>
+            <tbody id="moves-tbody">
+              <tr class="moves-empty-row">
+                <td colspan="3">No moves played yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="settings-grid">
+        <div class="setting-field">
+          <label class="field-label" for="opponent-select">Opponent</label>
+          <select id="opponent-select" name="opponent" class="select-input">
+            <option value="club">Club AI</option>
+            <option value="casual">Casual AI</option>
+            <option value="tactician">Tactician AI</option>
+            <option value="solo">Pass &amp; Play</option>
+          </select>
+        </div>
+
+        <div class="setting-field">
+          <label class="field-label" for="color-select">Play as</label>
+          <select id="color-select" name="playerColor" class="select-input">
+            <option value="w">White</option>
+            <option value="b">Black</option>
+          </select>
+        </div>
+
+        <div class="setting-toggles">
+          <button type="button" id="tts-toggle" class="btn btn-toggle is-on" aria-pressed="true">Voice Announcer: On</button>
+          <button type="button" id="sfx-toggle" class="btn btn-toggle is-on" aria-pressed="true">Sound Effects: On</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.bundle.js"></script>
+</body>
+</html>
